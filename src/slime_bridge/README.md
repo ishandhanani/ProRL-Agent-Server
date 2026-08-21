@@ -17,7 +17,7 @@ Slime calls one entry point, `generate_rollout_polar_async`, wired in via
   (`group_id`, `policy_version`, `rollout_step`) onto every task, and keeps
   async admission bounded to the current Slime rollout request;
 - converts each Polar `Trajectory` back into Slime `Sample`s (one per trace,
-  grouped with Slime 0.3.0 `group_id` so all traces from a trajectory count
+  grouped with Slime `rollout_id` so all traces from a trajectory count
   once), dropping empty or oversized traces;
 - computes dynamic-trace leave-one-trajectory-out advantages and zeroes out
   failed/aborted trajectories.
