@@ -18,13 +18,15 @@ lands on the gateway's catch-all route, which:
 2. **transforms** the request to the served model and adds training fields
    (`transform/`),
 3. forwards it to the configured inference server (`engine.py` handles
-   SGLang/vLLM specifics),
+   Dynamo/SGLang/vLLM specifics),
 4. **captures** the request + response as a completion record, and
 5. transforms the response back into the shape the agent expects.
 
 Streaming is **synthetic**: even when the agent asks for a token stream, the
 gateway makes one non-streaming backend call and replays the full answer as
 well-formed SSE — simpler, and enough for capture.
+
+Set `inference.engine: dynamo` and point `inference.base_url` at the Dynamo frontend to use Dynamo explicitly. This mode maps recognized Claude Code and Codex identity into `x-dynamo-session-id` and `x-dynamo-parent-session-id`, forwards only those canonical headers, and requests exact prompt IDs, completion IDs, and log probabilities through Dynamo's named `nvext` response fields. Polar's rollout API key remains Polar completion metadata and never replaces the harness session ID.
 
 A session moves through staged worker pools: **INIT** (start runtime + run the
 prepare recipe) → **READY** (wait for a run slot) → **RUNNING** (harness setup +
@@ -46,7 +48,7 @@ statuses are `COMPLETED`, `ERROR`, or `TIMEOUT`.
   `openai_responses` / `google`).
 - `transform/`: per-API request/response transformers (see
   [transform](transform/README.md)).
-- `engine.py`: inference-backend strategy (SGLang / vLLM) — injects
+- `engine.py`: inference-backend strategy (Dynamo / SGLang / vLLM) — injects
   token-id/logprob params and canonicalizes responses.
 - `proxy.py`: `InferenceClient`, the HTTP client to the inference server, with
   pause/resume generation gating.

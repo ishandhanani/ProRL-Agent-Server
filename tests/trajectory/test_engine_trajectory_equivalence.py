@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 
-from polar.gateway.engine import SGLangEngine, VLLMEngine
+from polar.gateway.engine import DynamoEngine, SGLangEngine, VLLMEngine
 from polar.trajectory.builder.per_request import PerRequestBuilder
 from polar.trajectory.builder.prefix_merging import PrefixMergingBuilder
 from polar.trajectory.builder.record_utils import build_trace_from_completion
@@ -104,6 +104,49 @@ def _vllm_record(
     )
 
 
+def _dynamo_record(
+    completion_id: str,
+    prompt_ids: list[int],
+    response_ids: list[int],
+    logprobs: list[float],
+    *,
+    content: str,
+    reasoning: str | None,
+    finish_reason: str,
+    prompt_messages: list[dict],
+    response_message: dict,
+) -> CompletionRecord:
+    """Dynamo named-nvext shape, normalized by the explicit backend."""
+    message = {"role": "assistant", "content": content, **response_message}
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
+    response = {
+        "choices": [
+            {
+                "message": message,
+                "finish_reason": finish_reason,
+                "logprobs": {
+                    "content": [
+                        {"token": f"t{tid}", "logprob": lp, "bytes": []}
+                        for tid, lp in zip(response_ids, logprobs)
+                    ]
+                },
+            }
+        ],
+        "nvext": {
+            "prompt_token_ids": list(prompt_ids),
+            "completion_token_ids": list(response_ids),
+            "prompt_logprobs": [None] * len(prompt_ids),
+        },
+    }
+    response = DynamoEngine().normalize_response(response)
+    return CompletionRecord(
+        completion_id=completion_id,
+        request={"messages": prompt_messages},
+        response=response,
+    )
+
+
 def _vllm_record_without_logprobs(
     completion_id: str,
     prompt_ids: list[int],
@@ -155,8 +198,10 @@ def test_single_turn_trace_is_identical_across_engines() -> None:
     )
     sg = build_trace_from_completion(_sglang_record("c1", **common))
     vllm = build_trace_from_completion(_vllm_record("c1", **common))
+    dynamo = build_trace_from_completion(_dynamo_record("c1", **common))
 
     _assert_traces_equal(sg, vllm)
+    _assert_traces_equal(sg, dynamo)
     # And the actual values are the correct ones.
     assert vllm.prompt_ids == [1, 2, 3]
     assert vllm.response_ids == [10, 11, 12, 13]
@@ -230,7 +275,13 @@ def test_per_request_builder_is_identical_across_engines() -> None:
             CompletionSession(session_id="s", completions=[_vllm_record("c1", **common)])
         )
     )
+    dynamo_traj = asyncio.run(
+        PerRequestBuilder().build(
+            CompletionSession(session_id="s", completions=[_dynamo_record("c1", **common)])
+        )
+    )
     _assert_traces_equal(sg_traj.traces[0], vllm_traj.traces[0])
+    _assert_traces_equal(sg_traj.traces[0], dynamo_traj.traces[0])
 
 
 def test_adapter_rollout_log_probs_are_identical_across_engines() -> None:
@@ -248,6 +299,7 @@ def test_adapter_rollout_log_probs_are_identical_across_engines() -> None:
     )
     sg = build_trace_from_completion(_sglang_record("c1", **common))
     vllm = build_trace_from_completion(_vllm_record("c1", **common))
+    dynamo = build_trace_from_completion(_dynamo_record("c1", **common))
 
     kwargs = dict(
         response_len=4,
@@ -258,7 +310,8 @@ def test_adapter_rollout_log_probs_are_identical_across_engines() -> None:
     )
     sg_lp = _extract_rollout_log_probs(sg, **kwargs)
     vllm_lp = _extract_rollout_log_probs(vllm, **kwargs)
-    assert sg_lp == vllm_lp == [-0.1, -0.2, -0.3, -0.4]
+    dynamo_lp = _extract_rollout_log_probs(dynamo, **kwargs)
+    assert sg_lp == vllm_lp == dynamo_lp == [-0.1, -0.2, -0.3, -0.4]
 
 
 def _two_turn_chain(record_fn) -> list[CompletionRecord]:
@@ -295,14 +348,22 @@ def _two_turn_chain(record_fn) -> list[CompletionRecord]:
 def test_prefix_merging_chain_is_identical_across_engines() -> None:
     builder = PrefixMergingBuilder(end_of_turn_token_id=_EOT)
     sg = asyncio.run(
-        builder.build(CompletionSession(session_id="s", completions=_two_turn_chain(_sglang_record)))
+        builder.build(
+            CompletionSession(session_id="s", completions=_two_turn_chain(_sglang_record))
+        )
     )
     vllm = asyncio.run(
         builder.build(CompletionSession(session_id="s", completions=_two_turn_chain(_vllm_record)))
     )
+    dynamo = asyncio.run(
+        builder.build(
+            CompletionSession(session_id="s", completions=_two_turn_chain(_dynamo_record))
+        )
+    )
 
-    assert len(sg.traces) == len(vllm.traces) == 1
+    assert len(sg.traces) == len(vllm.traces) == len(dynamo.traces) == 1
     _assert_traces_equal(sg.traces[0], vllm.traces[0])
+    _assert_traces_equal(sg.traces[0], dynamo.traces[0])
     # The merged stream is the prompt + raw responses + canonical interstitial,
     # with interstitial tokens masked out.
     assert vllm.traces[0].response_ids == [10, 11, _EOT, 50, 51, 20, 21, _EOT]

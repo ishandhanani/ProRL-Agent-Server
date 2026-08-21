@@ -1,7 +1,7 @@
 """Inference backend strategies for the Polar gateway.
 
-The gateway speaks the OpenAI Chat Completions API to a local inference server.
-Two backends are supported, and they differ only in:
+The gateway speaks the OpenAI Chat Completions API to an inference server.
+Backends differ only in:
 
   1. the request params that make them emit the token ids + per-token logprobs
      Polar needs for training, and
@@ -18,15 +18,17 @@ then sees one shape. The canonical shape is Polar's training output:
   - response token ids: ``choice.token_ids``       (or ``logprobs.content[].token_id``)
   - per-token logprobs: ``choice.logprobs.content[]`` with ``{token, token_id, logprob, ...}``
 
-SGLang reaches this shape via source-supported prompt-token/meta-info extensions
-plus a light response normalization. vLLM reaches it natively via the
-``return_token_ids`` request flag plus a light response rename.
+SGLang reaches this shape via source-supported prompt-token/meta-info extensions,
+vLLM via ``return_token_ids``, and Dynamo via named ``nvext`` fields.
 """
 
 from __future__ import annotations
 
 from abc import ABC
+from collections.abc import Mapping
 from typing import Any
+
+from polar.gateway.identity import canonical_dynamo_identity_headers
 
 
 class InferenceEngine(ABC):
@@ -55,6 +57,10 @@ class InferenceEngine(ABC):
         training shape overrides this.
         """
         return response
+
+    def identity_headers(self, headers: Mapping[str, str]) -> dict[str, str]:
+        """Return approved inference identity headers for this backend."""
+        return {}
 
     @staticmethod
     def _stamp_token_ids_onto_logprobs(choice: dict[str, Any]) -> None:
@@ -118,22 +124,57 @@ class SGLangEngine(InferenceEngine):
         if not isinstance(output_logprobs, list):
             return
 
-        token_ids: list[int] = []
+        token_metadata: list[tuple[int, Any, Any]] = []
         for item in output_logprobs:
             token_id = None
+            logprob = None
+            token = None
             if isinstance(item, (list, tuple)) and len(item) >= 2:
+                logprob = item[0]
                 token_id = item[1]
+                token = item[2] if len(item) >= 3 else None
             elif isinstance(item, dict):
                 token_id = item.get("token_id")
+                logprob = item.get("logprob")
+                token = item.get("token")
             if token_id is None:
                 continue
             try:
-                token_ids.append(int(token_id))
+                token_metadata.append((int(token_id), logprob, token))
             except (TypeError, ValueError):
                 continue
 
-        if token_ids:
-            choice["token_ids"] = token_ids
+        if not token_metadata:
+            return
+
+        choice["token_ids"] = [token_id for token_id, _, _ in token_metadata]
+
+        # Source SGLang's OpenAI logprob array can lag the authoritative
+        # output_token_logprobs metadata. Rebuild it when lengths differ so
+        # training never sees token IDs and sampled logprobs with different
+        # cardinalities.
+        logprobs = choice.get("logprobs")
+        if not isinstance(logprobs, dict):
+            return
+        content = logprobs.get("content")
+        if isinstance(content, list) and len(content) == len(token_metadata):
+            return
+
+        canonical_content: list[dict[str, Any]] = []
+        existing_content = content if isinstance(content, list) else []
+        for index, (token_id, logprob, token) in enumerate(token_metadata):
+            entry = (
+                dict(existing_content[index])
+                if index < len(existing_content) and isinstance(existing_content[index], dict)
+                else {}
+            )
+            entry["token_id"] = token_id
+            if logprob is not None:
+                entry["logprob"] = logprob
+            if token is not None:
+                entry["token"] = token
+            canonical_content.append(entry)
+        logprobs["content"] = canonical_content
 
 
 class VLLMEngine(InferenceEngine):
@@ -190,19 +231,66 @@ class VLLMEngine(InferenceEngine):
         InferenceEngine._stamp_token_ids_onto_logprobs(choice)
 
 
+class DynamoEngine(InferenceEngine):
+    """Dynamo OpenAI chat plus named ``nvext`` RL response fields."""
+
+    name = "dynamo"
+    _RESPONSE_FIELDS = (
+        "prompt_token_ids",
+        "completion_token_ids",
+        "prompt_logprobs",
+    )
+
+    def prepare_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        request = super().prepare_request(request)
+        request.setdefault("top_logprobs", 0)
+        request.setdefault("prompt_logprobs", 0)
+
+        nvext = request.setdefault("nvext", {})
+        if not isinstance(nvext, dict):
+            raise ValueError("Dynamo request nvext must be an object")
+        extra_fields = nvext.setdefault("extra_fields", [])
+        if not isinstance(extra_fields, list):
+            raise ValueError("Dynamo request nvext.extra_fields must be a list")
+        for field in self._RESPONSE_FIELDS:
+            if field not in extra_fields:
+                extra_fields.append(field)
+        return request
+
+    def normalize_response(self, response: dict[str, Any]) -> dict[str, Any]:
+        choices = response.get("choices")
+        nvext = response.get("nvext")
+        if not isinstance(choices, list) or not choices or not isinstance(nvext, dict):
+            return response
+
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            return response
+        prompt_token_ids = nvext.get("prompt_token_ids")
+        if isinstance(prompt_token_ids, list):
+            choice["input_token_ids"] = list(prompt_token_ids)
+        completion_token_ids = nvext.get("completion_token_ids")
+        if isinstance(completion_token_ids, list):
+            choice["token_ids"] = list(completion_token_ids)
+        self._stamp_token_ids_onto_logprobs(choice)
+        return response
+
+    def identity_headers(self, headers: Mapping[str, str]) -> dict[str, str]:
+        return canonical_dynamo_identity_headers(headers)
+
+
 _ENGINES: dict[str, type[InferenceEngine]] = {
+    DynamoEngine.name: DynamoEngine,
     SGLangEngine.name: SGLangEngine,
     VLLMEngine.name: VLLMEngine,
 }
 
 
 def get_engine(name: str) -> InferenceEngine:
-    """Return the inference engine strategy for ``name`` (``sglang`` | ``vllm``)."""
+    """Return the configured inference engine strategy."""
     try:
         engine_cls = _ENGINES[name]
     except KeyError:
         supported = ", ".join(sorted(_ENGINES))
-        raise ValueError(
-            f"Unknown inference engine {name!r}; supported: {supported}"
-        ) from None
+        raise ValueError(f"Unknown inference engine {name!r}; supported: {supported}") from None
     return engine_cls()

@@ -100,6 +100,30 @@ def test_inference_block_selects_engine_and_base_url(tmp_path: Path) -> None:
     assert node.inference_base_url == "http://127.0.0.1:8000"
 
 
+def test_inference_block_selects_explicit_dynamo_engine(tmp_path: Path) -> None:
+    path = _write_yaml(
+        tmp_path / "topology.yaml",
+        {
+            "gateway": {
+                "nodes": [
+                    {
+                        "id": "node-a",
+                        "public_url": "http://127.0.0.1:8100",
+                        "inference": {
+                            "engine": "dynamo",
+                            "base_url": "http://dynamo-frontend:8000",
+                        },
+                    }
+                ],
+            },
+        },
+    )
+
+    node = TopologyConfig.load(path).gateway.nodes[0]
+    assert node.engine == "dynamo"
+    assert node.inference_base_url == "http://dynamo-frontend:8000"
+
+
 def test_inference_engine_defaults_to_sglang(tmp_path: Path) -> None:
     path = _write_yaml(
         tmp_path / "topology.yaml",
