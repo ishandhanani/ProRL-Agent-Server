@@ -183,7 +183,7 @@ def render_instruction(
 
 
 def render_topology_template(topology_path: str | Path, args: Any) -> dict[str, Any]:
-    """Load a topology template and point every gateway node at Slime's router."""
+    """Point every gateway node at Slime's configured rollout endpoint."""
     router_url = resolve_sglang_router_base_url(args)
     if router_url is None:
         raise ValueError("sglang_router_ip and sglang_router_port must be set to render topology")
@@ -209,7 +209,7 @@ def render_topology_template(topology_path: str | Path, args: Any) -> dict[str, 
                     "public_url": node.public_url,
                     "model_served": node.model_served,
                     "inference": {
-                        "engine": "sglang",
+                        "engine": node.engine,
                         "base_url": router_url,
                     },
                     "max_init_workers": node.max_init_workers,

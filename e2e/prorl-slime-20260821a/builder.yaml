@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prorl-slime-20260821a-builder
+  namespace: idhanani-dynamo
+  labels:
+    app.kubernetes.io/name: prorl-slime-20260821a-builder
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/arch: arm64
+    nvidia.com/gpu.product: NVIDIA-GB200
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    - key: kubernetes.io/arch
+      operator: Equal
+      value: arm64
+      effect: NoSchedule
+  imagePullSecrets:
+    - name: regcred
+  containers:
+    - name: dind
+      image: docker:27-dind
+      securityContext:
+        privileged: true
+      env:
+        - name: DOCKER_TLS_CERTDIR
+          value: ""
+      command: ["dockerd-entrypoint.sh"]
+      args: ["--host=unix:///var/run/docker.sock", "--storage-driver=overlay2"]
+      resources:
+        requests:
+          cpu: "12"
+          memory: 32Gi
+        limits:
+          cpu: "24"
+          memory: 96Gi
+      volumeMounts:
+        - name: docker-graph
+          mountPath: /var/lib/docker
+        - name: workspace
+          mountPath: /workspace
+        - name: shared
+          mountPath: /shared
+        - name: registry-auth
+          mountPath: /root/.docker/config.json
+          subPath: config.json
+          readOnly: true
+  volumes:
+    - name: docker-graph
+      emptyDir:
+        sizeLimit: 200Gi
+    - name: workspace
+      emptyDir:
+        sizeLimit: 20Gi
+    - name: shared
+      persistentVolumeClaim:
+        claimName: shared-model-cache
+    - name: registry-auth
+      secret:
+        secretName: regcred
+        items:
+          - key: .dockerconfigjson
+            path: config.json

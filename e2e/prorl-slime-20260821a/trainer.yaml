@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prorl-slime-20260821a-trainer
+  namespace: idhanani-dynamo
+data:
+  dynamo_discovery.py: |
+    """Slime discovery for the isolated Dynamo worker."""
+    import os
+    import requests
+
+    def discover(_args):
+        raw = os.environ["DYNAMO_SGLANG_ENGINE_URLS"]
+        ready = []
+        errors = []
+        for value in raw.split(","):
+            url = value.strip().rstrip("/")
+            if not url:
+                continue
+            try:
+                response = requests.get(f"{url}/server_info", timeout=10)
+                response.raise_for_status()
+                response.json()
+                ready.append(url)
+            except Exception as exc:
+                errors.append(f"{url}: {exc}")
+        if not ready:
+            raise RuntimeError("No ready Dynamo SGLang engines: " + "; ".join(errors))
+        return ready
+  local.py: |
+    """Use native single-sequence attention with TE checkpoint-compatible layers."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.transformer.dot_product_attention import DotProductAttention
+
+    class SingleSequenceDotProductAttention(DotProductAttention):
+        """Adapt Slime's one-sequence THD batch to native Megatron attention."""
+
+        def forward(
+            self,
+            query,
+            key,
+            value,
+            attention_mask,
+            attn_mask_type=None,
+            attention_bias=None,
+            packed_seq_params=None,
+        ):
+            if packed_seq_params is None or packed_seq_params.qkv_format != "thd":
+                return super().forward(
+                    query,
+                    key,
+                    value,
+                    attention_mask,
+                    attn_mask_type=attn_mask_type,
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                )
+            # This E2E run has one real sequence; trailing padding is loss-masked.
+            return super().forward(
+                query.unsqueeze(1),
+                key.unsqueeze(1),
+                value.unsqueeze(1),
+                attention_mask,
+                attn_mask_type=attn_mask_type,
+                attention_bias=attention_bias,
+                packed_seq_params=None,
+            ).squeeze(1)
+
+    def spec(args, _config, _vp_stage=None):
+        layer_spec = get_gpt_layer_with_transformer_engine_spec(
+            num_experts=args.num_experts,
+            moe_grouped_gemm=args.moe_grouped_gemm,
+            qk_layernorm=args.qk_layernorm,
+            multi_latent_attention=args.multi_latent_attention,
+            moe_use_legacy_grouped_gemm=args.moe_use_legacy_grouped_gemm,
+        )
+        layer_spec.submodules.self_attention.submodules.core_attention = SingleSequenceDotProductAttention
+        return layer_spec
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prorl-slime-20260821a-trainer
+  namespace: idhanani-dynamo
+  labels:
+    app.kubernetes.io/name: prorl-slime-20260821a-trainer
+spec:
+  restartPolicy: Never
+  imagePullSecrets:
+    - name: regcred
+  nodeSelector:
+    kubernetes.io/arch: arm64
+    nvidia.com/gpu.product: NVIDIA-GB200
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    - key: kubernetes.io/arch
+      operator: Equal
+      value: arm64
+      effect: NoSchedule
+  containers:
+    - name: trainer
+      image: docker.io/ishandhanani/slime@sha256:b8ab3e2defd36edc9ae3704b5a116778dfb41842617ace9b7eb62aef99061983
+      imagePullPolicy: Always
+      command: ["bash", "/e2e/trainer-run.sh"]
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: DYNAMO_SGLANG_ENGINE_URLS
+          value: http://prorl-slime-20260821a-engine.idhanani-dynamo.svc.cluster.local:9090/engine
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: GLOO_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_CUMEM_ENABLE
+          value: "1"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+      resources:
+        requests:
+          cpu: "16"
+          memory: 128Gi
+        limits:
+          cpu: "32"
+          memory: 256Gi
+          nvidia.com/gpu: "1"
+      securityContext:
+        capabilities:
+          add: ["IPC_LOCK"]
+      volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+        - name: shared
+          mountPath: /shared
+        - name: e2e-local
+          mountPath: /e2e
+        - name: e2e-config
+          mountPath: /root/slime/dynamo_discovery.py
+          subPath: dynamo_discovery.py
+        - name: e2e-config
+          mountPath: /root/slime/local.py
+          subPath: local.py
+  volumes:
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 16Gi
+    - name: shared
+      persistentVolumeClaim:
+        claimName: shared-model-cache
+    - name: e2e-local
+      configMap:
+        name: prorl-slime-20260821a-files
+    - name: e2e-config
+      configMap:
+        name: prorl-slime-20260821a-trainer

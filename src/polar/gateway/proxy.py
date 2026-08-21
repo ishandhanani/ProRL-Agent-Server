@@ -66,6 +66,10 @@ class InferenceClient:
     """
 
     _LIVENESS_TIMEOUT_SECONDS = 900.0
+    _IDENTITY_HEADER_ALLOWLIST = (
+        "x-dynamo-session-id",
+        "x-dynamo-parent-session-id",
+    )
 
     def __init__(self, base_url: str, engine: InferenceEngine):
         self.base_url = base_url.rstrip("/")
@@ -111,7 +115,12 @@ class InferenceClient:
             return UpstreamTimeoutError("Upstream request timed out")
         return UpstreamTransportError(f"Upstream request failed: {exc}")
 
-    async def completion(self, request: dict[str, Any]) -> dict[str, Any]:
+    async def completion(
+        self,
+        request: dict[str, Any],
+        *,
+        identity_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Non-streaming chat completion. Returns the full JSON response."""
         await self._acquire_generation_slot()
         client = await self._get_client()
@@ -121,11 +130,16 @@ class InferenceClient:
         request_copy.pop("stream", None)
         request_copy["stream"] = False
         request_copy = self.engine.prepare_request(request_copy)
+        upstream_headers = {"Content-Type": "application/json"}
+        for name in self._IDENTITY_HEADER_ALLOWLIST:
+            value = (identity_headers or {}).get(name)
+            if value:
+                upstream_headers[name] = value
         try:
             resp = await client.post(
                 "/v1/chat/completions",
                 json=request_copy,
-                headers={"Content-Type": "application/json"},
+                headers=upstream_headers,
             )
         except httpx.RequestError as exc:
             raise self._translate_transport_error(exc) from exc

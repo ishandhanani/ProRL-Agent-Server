@@ -615,6 +615,7 @@ async def proxy_request(request: Request, path: str):
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
     headers = {k: v for k, v in request.headers.items()}
+    inference_identity_headers = state.inference.engine.identity_headers(headers)
     full_path = request.url.path
     api_type = detect(full_path, headers, body)
     try:
@@ -656,6 +657,7 @@ async def proxy_request(request: Request, path: str):
             session_id,
             original_model=original_model,
             session_info=session_info,
+            inference_identity_headers=inference_identity_headers,
         )
     return await _handle_non_streaming(
         api_type,
@@ -665,6 +667,7 @@ async def proxy_request(request: Request, path: str):
         session_id,
         original_model=original_model,
         session_info=session_info,
+        inference_identity_headers=inference_identity_headers,
     )
 
 
@@ -677,10 +680,14 @@ async def _handle_non_streaming(
     *,
     original_model: str,
     session_info: Any | None,
+    inference_identity_headers: dict[str, str],
 ) -> JSONResponse:
     state = get_state()
     try:
-        response = await state.inference.completion(openai_request)
+        response = await state.inference.completion(
+            openai_request,
+            identity_headers=inference_identity_headers,
+        )
     except UpstreamError as exc:
         logger.warning("Non-streaming upstream error for session %s: %s", session_id, exc)
         return _upstream_error_response(api_type, exc)
@@ -710,12 +717,16 @@ async def _handle_streaming(
     *,
     original_model: str,
     session_info: Any | None,
+    inference_identity_headers: dict[str, str],
 ) -> StreamingResponse | JSONResponse:
     state = get_state()
     non_stream_request = {k: v for k, v in openai_request.items() if k != "stream_options"}
     non_stream_request["stream"] = False
     try:
-        response = await state.inference.completion(non_stream_request)
+        response = await state.inference.completion(
+            non_stream_request,
+            identity_headers=inference_identity_headers,
+        )
     except UpstreamError as exc:
         logger.warning("Upstream error for streaming session %s: %s", session_id, exc)
         return _upstream_error_response(api_type, exc)
