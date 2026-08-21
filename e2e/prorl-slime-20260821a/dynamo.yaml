@@ -1,0 +1,231 @@
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: prorl-slime-20260821a
+  namespace: idhanani-dynamo
+  labels:
+    app.kubernetes.io/name: prorl-slime-20260821a
+    app.kubernetes.io/part-of: dynamo
+spec:
+  backendFramework: sglang
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          imagePullSecrets:
+            - name: regcred
+          nodeSelector:
+            kubernetes.io/arch: arm64
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: docker.io/ishandhanani/dynamo-sglang@sha256:a64f9de3d5aa6fa491899ab93449cf1fe2ee07809e63c2a815dde6b681e6a5dc
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-m", "dynamo.frontend"]
+              args:
+                - --router-mode
+                - round-robin
+              env:
+                - name: DYN_SGLANG_ENABLE_GENERATE
+                  value: "1"
+                - name: DYN_REQUEST_TRACE
+                  value: "1"
+                - name: DYN_REQUEST_TRACE_SINKS
+                  value: jsonl_gz
+                - name: DYN_REQUEST_TRACE_OUTPUT_PATH
+                  value: /shared/test-artifacts/prorl-slime-20260821a/traces/frontend
+                - name: DYN_AUDIT_SINKS
+                  value: jsonl_gz
+                - name: DYN_AUDIT_OUTPUT_PATH
+                  value: /shared/test-artifacts/prorl-slime-20260821a/traces/audit
+                - name: DYN_AUDIT_FORCE_LOGGING
+                  value: "true"
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 8Gi
+                limits:
+                  cpu: "8"
+                  memory: 16Gi
+              volumeMounts:
+                - name: shared
+                  mountPath: /shared
+          volumes:
+            - name: shared
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+
+    - name: SGLangWorker
+      type: worker
+      replicas: 1
+      sharedMemorySize: 32Gi
+      podTemplate:
+        spec:
+          hostIPC: true
+          imagePullSecrets:
+            - name: regcred
+          nodeSelector:
+            kubernetes.io/arch: arm64
+            nvidia.com/gpu.product: NVIDIA-GB200
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: docker.io/ishandhanani/dynamo-sglang@sha256:a64f9de3d5aa6fa491899ab93449cf1fe2ee07809e63c2a815dde6b681e6a5dc
+              imagePullPolicy: IfNotPresent
+              workingDir: /workspace
+              command: ["python3", "-m", "dynamo.sglang"]
+              args:
+                - --model-path
+                - /shared/hwoo-miles/Qwen3-4B
+                - --served-model-name
+                - Qwen/Qwen3-4B
+                - --tp-size
+                - "1"
+                - --mem-fraction-static
+                - "0.75"
+                - --context-length
+                - "32768"
+                - --skip-server-warmup
+                - --enable-rl
+                - --endpoint-types
+                - none
+                - --engine-route
+                - server_info=get_server_info
+                - --engine-route
+                - health_generate=get_server_info
+                - --engine-route
+                - flush_cache=flush_cache
+                - --engine-route
+                - pause_generation=pause_generation:tm
+                - --engine-route
+                - continue_generation=continue_generation:tm
+                - --engine-route
+                - init_weights_update_group=init_weights_update_group
+                - --engine-route
+                - destroy_weights_update_group=destroy_weights_update_group
+                - --engine-route
+                - update_weights_from_distributed=update_weights_from_distributed:tm
+              env:
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: PYTHONHASHSEED
+                  value: "0"
+              ports:
+                - name: system
+                  containerPort: 9090
+              resources:
+                requests:
+                  cpu: "8"
+                  memory: 64Gi
+                limits:
+                  cpu: "16"
+                  memory: 128Gi
+                  nvidia.com/gpu: "1"
+              securityContext:
+                runAsUser: 0
+                capabilities:
+                  add: ["IPC_LOCK"]
+              volumeMounts:
+                - name: shared
+                  mountPath: /shared
+          volumes:
+            - name: shared
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+
+    - name: ThunderagentRouter
+      type: worker
+      replicas: 1
+      podTemplate:
+        spec:
+          imagePullSecrets:
+            - name: regcred
+          nodeSelector:
+            kubernetes.io/arch: arm64
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: docker.io/ishandhanani/dynamo-sglang@sha256:a64f9de3d5aa6fa491899ab93449cf1fe2ee07809e63c2a815dde6b681e6a5dc
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-m", "dynamo.thunderagent_router"]
+              args:
+                - --endpoint
+                - idhanani-dynamo-prorl-slime-20260821a.backend.generate
+                - --model-name
+                - Qwen/Qwen3-4B
+                - --model-path
+                - /shared/hwoo-miles/Qwen3-4B
+                - --publish-sglang-generate
+                - --dyn-reasoning-parser
+                - qwen3
+                - --dyn-tool-call-parser
+                - qwen3_coder
+                - --router-block-size
+                - "16"
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 8Gi
+                limits:
+                  cpu: "8"
+                  memory: 16Gi
+              volumeMounts:
+                - name: shared
+                  mountPath: /shared
+          volumes:
+            - name: shared
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prorl-slime-20260821a-engine
+  namespace: idhanani-dynamo
+spec:
+  selector:
+    nvidia.com/dynamo-graph-deployment-name: prorl-slime-20260821a
+    nvidia.com/dynamo-component: SGLangWorker
+  ports:
+    - name: system
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prorl-slime-20260821a-polar
+  namespace: idhanani-dynamo
+spec:
+  selector:
+    app.kubernetes.io/name: prorl-slime-20260821a-builder
+  ports:
+    - name: rollout
+      port: 8080
+      targetPort: 8080
+    - name: gateway
+      port: 8100
+      targetPort: 8100

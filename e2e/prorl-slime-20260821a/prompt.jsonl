@@ -1,0 +1,1 @@
+{"prompt":[{"role":"user","content":"Run the nested Dynamo rollout smoke and preserve its trajectory."}],"label":"42","metadata":{"case":"dynamo-prorl-nested"}}

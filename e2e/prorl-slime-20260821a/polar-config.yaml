@@ -1,0 +1,65 @@
+polar_rollout_url: http://prorl-slime-20260821a-polar.idhanani-dynamo.svc.cluster.local:8080
+polar_gateway_url: http://prorl-slime-20260821a-polar.idhanani-dynamo.svc.cluster.local:8100
+polar_reward_key: score
+polar_max_async_level: 1
+polar_request_timeout: 600
+polar_callback_host: CALLBACK_HOST
+polar_min_complete_accept_fraction: 1.0
+
+polar_task_template:
+  timeout_seconds: 600
+  runtime:
+    backend: docker
+    image: polar-localhost-calculator:prorl-20260821a
+    network: host
+    workdir: /polar/session/workspace
+    prepare:
+      - type: exec
+        command: >-
+          rm -rf /polar/session/workspace &&
+          mkdir -p /polar/session/workspace /polar/session/logs/agent &&
+          cd /polar/session/workspace &&
+          git init -q &&
+          git config user.email 'polar@test' &&
+          git config user.name 'Polar' &&
+          printf 'uninitialized\n' > answer.txt &&
+          git add answer.txt &&
+          git commit -qm initial
+    eval_prepare:
+      - type: exec
+        command: >-
+          rm -rf /polar/session/workspace &&
+          mkdir -p /polar/session/workspace /polar/session/logs/agent &&
+          cd /polar/session/workspace &&
+          git init -q &&
+          git config user.email 'polar@test' &&
+          git config user.name 'Polar' &&
+          printf 'uninitialized\n' > answer.txt &&
+          git add answer.txt &&
+          git commit -qm initial
+  agent:
+    harness: shell
+    model_name: Qwen/Qwen3-4B
+    custom_shell:
+      command: >-
+        python3 -c 'import json, os, urllib.request;
+        base=os.environ["OPENAI_BASE_URL"].rstrip("/");
+        sid=os.environ["SESSION_ID"];
+        calls=[(sid+"-root",None),(sid+"-child",sid+"-root"),(sid+"-grandchild",sid+"-child")];
+        out=[];
+        [(lambda req: out.append(json.load(urllib.request.urlopen(req, timeout=120))))(urllib.request.Request(base+"/chat/completions",data=json.dumps(dict(model="Qwen/Qwen3-4B",messages=[dict(role="user",content="Return only the number 42.")],max_tokens=16,temperature=0)).encode(),headers=dict([("Content-Type","application/json"),("Authorization","Bearer "+sid),("thread-id",child)]+([("x-codex-parent-thread-id",parent)] if parent else [])),method="POST")) for child,parent in calls];
+        open("/polar/session/workspace/answer.txt","w").write(json.dumps(out[-1])+"\n")'
+  builder:
+    strategy: prefix_merging
+  evaluator:
+    strategy: test_on_output
+    refresh_runtime: false
+    config:
+      repo_dir: /polar/session/workspace
+      patch_command: cd /polar/session/workspace && git add -A && git diff --cached --binary
+      test_command: test -s answer.txt && ! grep -qx uninitialized answer.txt && echo 'PASSED dynamo_prorl_nested'
+      test_timeout: 60
+      expected_output_json:
+        dynamo_prorl_nested: PASSED
+
+polar_task_id_template: prorl-slime-e2e-{rollout_id}-{sample.group_index}
